@@ -1,0 +1,585 @@
+# ============================================================
+# VMware VM Backup Script - Cold OVF/OVA Export
+# Features: Dry Run, Progress Bars, Sequential Backup
+# Prerequisites: VMware PowerCLI installed
+# Run as: Administrator
+# Usage: .\VMBackup.ps1 -DryRun      (validation only)
+#        .\VMBackup.ps1               (real backup)
+# ============================================================
+
+Param(
+    [Switch]$DryRun
+)
+
+# ============================================================
+# CONFIGURATION - Edit these values before running
+# ============================================================
+$vCenterServer  = "192.168.175.92"
+$backupRoot     = "D:\VMBackups"
+$logFile        = "D:\VMBackups\BackupLog_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
+$exportFormat   = "ovf"                         # "ovf" or "ova"
+
+$vmNames = @(
+    "AVG-LDC1-GS01",
+    "AVG-LDC1-LN01",
+    "AVG-LDC1-PS01",
+    "AVG-LDC1-RS01",
+    "AVG-LDC1-US01",
+    "AVG-RDC1-GS01",
+    "AVG-RDC1-PS01",
+    "AVG-RDC1-US01",
+    "AVG-SDPD-GS01",
+    "AVG-SDPD-PS01",
+    "AVG-SDPD-US01",
+    "AVG-SDPD-US02",
+    "AVG-SDPD-US03",
+    "AVG-SDPD-WS04",
+    "AVG-SPHZ-AW01"
+)
+
+set-powercliconfiguration -invalidcertificateaction Ignore -confirm:$false
+
+# ============================================================
+# FUNCTIONS
+# ============================================================
+Function Write-Log {
+    Param([string]$Message, [string]$Level = "INFO")
+    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $logEntry  = "$timestamp [$Level] $Message"
+    If (!(Test-Path (Split-Path $logFile))) {
+        New-Item -ItemType Directory -Path (Split-Path $logFile) -Force | Out-Null
+    }
+    Add-Content -Path $logFile -Value $logEntry
+    Switch ($Level) {
+        "INFO"    { Write-Host $logEntry -ForegroundColor Cyan }
+        "SUCCESS" { Write-Host $logEntry -ForegroundColor Green }
+        "WARNING" { Write-Host $logEntry -ForegroundColor Yellow }
+        "ERROR"   { Write-Host $logEntry -ForegroundColor Red }
+    }
+}
+
+Function Write-Check {
+    Param(
+        [string]$CheckName,
+        [bool]$Passed,
+        [string]$Detail = ""
+    )
+    If ($Passed) {
+        Write-Host "  [PASS] $CheckName" -ForegroundColor Green
+        If ($Detail) { Write-Host "         $Detail" -ForegroundColor Gray }
+    } Else {
+        Write-Host "  [FAIL] $CheckName" -ForegroundColor Red
+        If ($Detail) { Write-Host "         $Detail" -ForegroundColor Yellow }
+        $script:allPassed = $false
+    }
+    Return [PSCustomObject]@{
+        Check  = $CheckName
+        Status = If ($Passed) { "PASS" } Else { "FAIL" }
+        Detail = $Detail
+    }
+}
+
+Function Get-FolderSize {
+    Param([string]$Path)
+    $size = (Get-ChildItem -Path $Path -Recurse -ErrorAction SilentlyContinue |
+        Measure-Object -Property Length -Sum).Sum
+    Return [math]::Round($size / 1GB, 2)
+}
+
+Function Show-VMProgress {
+    Param(
+        [string]$VMName,
+        [string]$Stage,
+        [int]$PercentComplete,
+        [int]$VMNumber,
+        [int]$TotalVMs,
+        [string]$CurrentOperation = ""
+    )
+    $overallPercent = [math]::Round((($VMNumber - 1) / $TotalVMs) * 100)
+    Write-Progress `
+        -Id 1 `
+        -Activity "VMware Backup Progress" `
+        -Status "Processing VM $VMNumber of $TotalVMs : $VMName" `
+        -PercentComplete $overallPercent `
+        -CurrentOperation "Overall Progress"
+
+    Write-Progress `
+        -Id 2 `
+        -ParentId 1 `
+        -Activity "Current VM: $VMName" `
+        -Status $Stage `
+        -PercentComplete $PercentComplete `
+        -CurrentOperation $CurrentOperation
+}
+
+# ============================================================
+# CREDENTIAL SECTION
+# ============================================================
+
+# Option 1 - Prompt for credentials at runtime (Most Secure)
+Write-Host "`n============================================"  -ForegroundColor Cyan
+Write-Host " vCenter Authentication"                         -ForegroundColor Cyan
+Write-Host "============================================`n"  -ForegroundColor Cyan
+Write-Host "Enter your vCenter credentials:" -ForegroundColor Yellow
+$credential = Get-Credential -Message "Enter vCenter credentials for $vCenterServer"
+
+# ---- Uncomment ONE of the options below if you prefer not to be prompted ----
+
+# Option 2 - Hardcoded credentials (Less secure - use only in lab environments)
+# $username   = "administrator@vsphere.local"
+# $password   = ConvertTo-SecureString "YourPassword" -AsPlainText -Force
+# $credential = New-Object System.Management.Automation.PSCredential($username, $password)
+
+# Option 3 - Encrypted credential file (Secure - recommended for automation)
+# First time setup - run this once to save credentials:
+# $credential = Get-Credential
+# $credential | Export-Clixml -Path "C:\Scripts\vcenter_cred.xml"
+# Then use this line to load them each run:
+# $credential = Import-Clixml -Path "C:\Scripts\vcenter_cred.xml"
+
+# Option 4 - Windows credential manager (Most secure for automation)
+# Requires CredentialManager module: Install-Module -Name CredentialManager -Force
+# First time setup - run this once:
+# New-StoredCredential -Target "vCenter" -UserName "administrator@vsphere.local" -Password "YourPassword" -Persist LocalMachine
+# Then use this line to load them each run:
+# $credential = Get-StoredCredential -Target "vCenter"
+
+# ============================================================
+# VALIDATE CREDENTIALS BEFORE PROCEEDING
+# ============================================================
+Function Connect-VCenter {
+    Param([bool]$Silent = $false)
+    Try {
+        # Ignore SSL certificate warnings for self-signed certs
+        Set-PowerCLIConfiguration `
+            -InvalidCertificateAction Ignore `
+            -Confirm:$false | Out-Null
+
+        $connection = Connect-VIServer `
+            -Server $vCenterServer `
+            -Credential $credential `
+            -ErrorAction Stop
+
+        If (!$Silent) {
+            Write-Log "Connected to vCenter: $vCenterServer" "SUCCESS"
+            Write-Log "Logged in as: $($connection.User)"
+        }
+        Return $true
+    } Catch [VMware.VimAutomation.ViCore.Types.V1.ErrorHandling.InvalidLogin] {
+        Write-Log "Invalid username or password for $vCenterServer" "ERROR"
+        Return $false
+    } Catch [System.Net.WebException] {
+        Write-Log "Cannot reach vCenter server: $vCenterServer" "ERROR"
+        Write-Log "Check server name/IP and network connectivity" "ERROR"
+        Return $false
+    } Catch {
+        Write-Log "vCenter connection error: $_" "ERROR"
+        Return $false
+    }
+}
+
+# Test credentials immediately with retry logic
+$maxRetries = 3
+$attempt    = 0
+$connected  = $false
+
+While (!$connected -and $attempt -lt $maxRetries) {
+    $attempt++
+    Write-Host "`nConnection attempt $attempt of $maxRetries..." -ForegroundColor Yellow
+
+    $connected = Connect-VCenter
+
+    If (!$connected -and $attempt -lt $maxRetries) {
+        Write-Host "`nWould you like to re-enter your credentials?" -ForegroundColor Yellow
+        $retry = Read-Host "Press Y to retry or any key to exit"
+
+        If ($retry -ne "Y" -and $retry -ne "y") {
+            Write-Host "Exiting script" -ForegroundColor Red
+            Exit 1
+        }
+
+        # Re-prompt for credentials
+        Write-Host "`nRe-enter your vCenter credentials:" -ForegroundColor Yellow
+        $credential = Get-Credential -Message "vCenter credentials for $vCenterServer (Attempt $($attempt + 1) of $maxRetries)"
+    }
+}
+
+If (!$connected) {
+    Write-Host "`nFailed to connect after $maxRetries attempts - Exiting" -ForegroundColor Red
+    Exit 1
+}
+
+
+
+# ============================================================
+# PRE-FLIGHT CHECKS
+# ============================================================
+Function Invoke-PreFlightChecks {
+    $validationResults = @()
+    $script:allPassed  = $true
+    $freeSpaceGB       = 0
+
+    # Check PowerCLI
+    Write-Host "`n[1/6] Checking PowerCLI Installation..." -ForegroundColor Cyan
+    $powercli = Get-Module -ListAvailable -Name VMware.PowerCLI
+    $validationResults += Write-Check `
+        -CheckName "PowerCLI Installed" `
+        -Passed ($null -ne $powercli) `
+        -Detail $(If ($powercli) {"Version: $($powercli.Version)"} Else {"Run: Install-Module -Name VMware.PowerCLI -Force"})
+
+    # Verify vCenter still connected
+    Write-Host "`n[2/6] Checking vCenter Connectivity..." -ForegroundColor Cyan
+    $isConnected = ($global:DefaultVIServers | Where-Object { $_.Name -eq $vCenterServer -and $_.IsConnected }).Count -gt 0
+    $validationResults += Write-Check `
+        -CheckName "vCenter Connection" `
+        -Passed $isConnected `
+        -Detail $(If ($isConnected) {"Connected to $vCenterServer"} Else {"Not connected - check credentials"})
+
+    # Check backup destination
+    Write-Host "`n[3/6] Checking Backup Destination..." -ForegroundColor Cyan
+    $pathExists = Test-Path $backupRoot
+    If (!$pathExists) {
+        Try {
+            New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
+            $pathExists = $true
+        } Catch {}
+    }
+    $validationResults += Write-Check `
+        -CheckName "Backup Path Accessible" `
+        -Passed $pathExists `
+        -Detail "Path: $backupRoot"
+
+    If ($pathExists) {
+        Try {
+            $testFile = Join-Path $backupRoot "writetest.tmp"
+            [System.IO.File]::WriteAllText($testFile, "test")
+            Remove-Item $testFile -Force
+            $validationResults += Write-Check `
+                -CheckName "Write Permission" `
+                -Passed $true `
+                -Detail "Write access confirmed"
+        } Catch {
+            $validationResults += Write-Check `
+                -CheckName "Write Permission" `
+                -Passed $false `
+                -Detail "No write access to $backupRoot"
+        }
+    }
+
+    $drive       = Split-Path -Qualifier $backupRoot
+    $freeSpaceGB = [math]::Round((Get-PSDrive -Name $drive.TrimEnd(':')).Free / 1GB, 2)
+    $validationResults += Write-Check `
+        -CheckName "Disk Space" `
+        -Passed ($freeSpaceGB -gt 50) `
+        -Detail "$freeSpaceGB GB free (minimum recommended: 50GB)"
+
+    # Check VMs
+    Write-Host "`n[4/6] Checking VMs..." -ForegroundColor Cyan
+    ForEach ($vmName in $vmNames) {
+        Try {
+            $vm = Get-VM -Name $vmName -ErrorAction Stop
+            $validationResults += Write-Check `
+                -CheckName "VM Found: $vmName" `
+                -Passed $true `
+                -Detail "Power State: $($vm.PowerState) | OS: $($vm.Guest.OSFullName)"
+        } Catch {
+            $validationResults += Write-Check `
+                -CheckName "VM Found: $vmName" `
+                -Passed $false `
+                -Detail "VM not found in vCenter"
+        }
+    }
+
+    # Check VMware Tools
+    Write-Host "`n[5/6] Checking VMware Tools..." -ForegroundColor Cyan
+    ForEach ($vmName in $vmNames) {
+        Try {
+            $vm          = Get-VM -Name $vmName -ErrorAction Stop
+            $toolsStatus = $vm.ExtensionData.Guest.ToolsStatus
+            $toolsOk     = $toolsStatus -in @("toolsOk", "toolsOld")
+            $validationResults += Write-Check `
+                -CheckName "VMware Tools: $vmName" `
+                -Passed $toolsOk `
+                -Detail "Status: $toolsStatus"
+        } Catch {
+            $validationResults += Write-Check `
+                -CheckName "VMware Tools: $vmName" `
+                -Passed $false `
+                -Detail "Could not check tools status"
+        }
+    }
+
+    # Estimate disk space
+    Write-Host "`n[6/6] Estimating Backup Size..." -ForegroundColor Cyan
+    $totalEstimatedGB = 0
+    ForEach ($vmName in $vmNames) {
+        Try {
+            $vm          = Get-VM -Name $vmName -ErrorAction Stop
+            $usedSpaceGB = [math]::Round(($vm | Get-HardDisk |
+                Measure-Object -Property CapacityGB -Sum).Sum, 2)
+            $totalEstimatedGB += $usedSpaceGB
+            $validationResults += Write-Check `
+                -CheckName "Estimated Size: $vmName" `
+                -Passed $true `
+                -Detail "Provisioned size: $usedSpaceGB GB"
+        } Catch {
+            $validationResults += Write-Check `
+                -CheckName "Estimated Size: $vmName" `
+                -Passed $false `
+                -Detail "Could not estimate size"
+        }
+    }
+
+    $spaceOk = $freeSpaceGB -gt $totalEstimatedGB
+    $validationResults += Write-Check `
+        -CheckName "Sufficient Space for All VMs" `
+        -Passed $spaceOk `
+        -Detail "Required: ~$totalEstimatedGB GB | Available: $freeSpaceGB GB"
+
+    $passed = ($validationResults | Where-Object { $_.Status -eq "PASS" }).Count
+    $failed = ($validationResults | Where-Object { $_.Status -eq "FAIL" }).Count
+
+    Write-Host "`n============================================" -ForegroundColor Cyan
+    Write-Host "VALIDATION SUMMARY"                            -ForegroundColor Cyan
+    Write-Host "============================================"  -ForegroundColor Cyan
+    Write-Host "Total Checks    : $($validationResults.Count)"
+    Write-Host "Passed          : $passed"                     -ForegroundColor Green
+    Write-Host "Failed          : $failed"                     -ForegroundColor $(If ($failed -gt 0) {"Red"} Else {"Green"})
+    Write-Host "Estimated Total : $totalEstimatedGB GB"
+    Write-Host "Available Space : $freeSpaceGB GB"
+    Write-Host "============================================"  -ForegroundColor Cyan
+
+    $validationResults | Export-Csv `
+        -Path "$backupRoot\ValidationReport_$(Get-Date -Format 'yyyyMMdd_HHmmss').csv" `
+        -NoTypeInformation
+
+    Return $validationResults
+}
+
+# ============================================================
+# DRY RUN MODE
+# ============================================================
+If ($DryRun) {
+    Write-Host "`n============================================" -ForegroundColor Yellow
+    Write-Host " DRY RUN MODE - No changes will be made"      -ForegroundColor Yellow
+    Write-Host "============================================`n" -ForegroundColor Yellow
+    Invoke-PreFlightChecks | Out-Null
+
+    If ($script:allPassed) {
+        Write-Host "`nALL CHECKS PASSED - Safe to run backup" -ForegroundColor Green
+        Write-Host "Run without -DryRun switch to start backup`n" -ForegroundColor Green
+    } Else {
+        Write-Host "`nFix the failed checks above before running backup`n" -ForegroundColor Red
+    }
+
+    Disconnect-VIServer -Server $vCenterServer -Confirm:$false -ErrorAction SilentlyContinue
+    Exit 0
+}
+
+# ============================================================
+# REAL BACKUP MODE
+# ============================================================
+Write-Host "`n============================================"  -ForegroundColor Cyan
+Write-Host " RUNNING PRE-FLIGHT CHECKS BEFORE BACKUP"       -ForegroundColor Cyan
+Write-Host "============================================`n"  -ForegroundColor Cyan
+
+Invoke-PreFlightChecks | Out-Null
+
+If (!$script:allPassed) {
+    Write-Host "`nPre-flight checks failed - Aborting backup" -ForegroundColor Red
+    Disconnect-VIServer -Server $vCenterServer -Confirm:$false -ErrorAction SilentlyContinue
+    Exit 1
+}
+
+Write-Host "`nAll checks passed - Starting sequential backup...`n" -ForegroundColor Green
+
+# ============================================================
+# SEQUENTIAL BACKUP LOOP
+# ============================================================
+$results   = @()
+$startTime = Get-Date
+$vmCount   = $vmNames.Count
+
+Write-Log "============================================"
+Write-Log "Starting sequential backup of $vmCount VMs"
+Write-Log "Backup destination : $backupRoot"
+Write-Log "Export format      : $exportFormat"
+Write-Log "============================================"
+
+For ($i = 0; $i -lt $vmCount; $i++) {
+    $vmName      = $vmNames[$i]
+    $vmNumber    = $i + 1
+    $vmStartTime = Get-Date
+
+    Write-Log "--------------------------------------------"
+    Write-Log "[$vmNumber/$vmCount] Starting backup: $vmName"
+    Write-Log "--------------------------------------------"
+
+    Try {
+        $vm = Get-VM -Name $vmName -ErrorAction Stop
+
+        $vmBackupPath = Join-Path $backupRoot "$vmName`_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
+        New-Item -ItemType Directory -Path $vmBackupPath -Force | Out-Null
+
+        $originalPowerState = $vm.PowerState
+
+        # ---- STAGE 1: Shutdown (0-25%) ----
+        If ($originalPowerState -eq "PoweredOn") {
+            Show-VMProgress -VMName $vmName -Stage "Shutting down VM..." `
+                -PercentComplete 5 -VMNumber $vmNumber -TotalVMs $vmCount `
+                -CurrentOperation "Requesting graceful shutdown via VMware Tools"
+
+            Write-Log "Shutting down VM gracefully..."
+            Shutdown-VMGuest -VM $vm -Confirm:$false | Out-Null
+
+            $timeout = 300
+            $elapsed = 0
+            While ((Get-VM -Name $vmName).PowerState -ne "PoweredOff" -and $elapsed -lt $timeout) {
+                $shutdownPercent = [math]::Min(24, 5 + [math]::Round(($elapsed / $timeout) * 20))
+                Show-VMProgress -VMName $vmName -Stage "Waiting for shutdown..." `
+                    -PercentComplete $shutdownPercent -VMNumber $vmNumber -TotalVMs $vmCount `
+                    -CurrentOperation "Elapsed: $elapsed seconds of max $timeout seconds"
+                Start-Sleep -Seconds 10
+                $elapsed += 10
+            }
+
+            If ((Get-VM -Name $vmName).PowerState -ne "PoweredOff") {
+                Write-Log "Graceful shutdown timed out - forcing power off" "WARNING"
+                Stop-VM -VM $vm -Confirm:$false | Out-Null
+                Start-Sleep -Seconds 10
+            }
+
+            Write-Log "VM powered off successfully" "SUCCESS"
+        }
+
+        # ---- STAGE 2: Export (25-85%) ----
+        Show-VMProgress -VMName $vmName -Stage "Exporting VM to $exportFormat..." `
+            -PercentComplete 25 -VMNumber $vmNumber -TotalVMs $vmCount `
+            -CurrentOperation "Destination: $vmBackupPath"
+
+        Write-Log "Exporting VM to $vmBackupPath"
+
+        $exportJob = Start-Job -ScriptBlock {
+            Param($server, $user, $pass, $vmName, $destination, $format)
+            Import-Module VMware.PowerCLI -ErrorAction SilentlyContinue
+            Set-PowerCLIConfiguration -InvalidCertificateAction Ignore -Confirm:$false | Out-Null
+            $secPass    = ConvertTo-SecureString $pass -AsPlainText -Force
+            $cred       = New-Object System.Management.Automation.PSCredential($user, $secPass)
+            Connect-VIServer -Server $server -Credential $cred | Out-Null
+            $vm = Get-VM -Name $vmName
+            Export-VApp -VM $vm -Destination $destination -Format $format -Confirm:$false
+        } -ArgumentList $vCenterServer, $credential.UserName, $credential.GetNetworkCredential().Password, $vmName, $vmBackupPath, $exportFormat
+
+        $exportPercent = 25
+        While ($exportJob.State -eq "Running") {
+            $exportPercent  = [math]::Min(85, $exportPercent + 2)
+            $currentSizeGB  = Get-FolderSize -Path $vmBackupPath
+            Show-VMProgress -VMName $vmName -Stage "Exporting $exportFormat file..." `
+                -PercentComplete $exportPercent -VMNumber $vmNumber -TotalVMs $vmCount `
+                -CurrentOperation "Written so far: $currentSizeGB GB"
+            Start-Sleep -Seconds 5
+        }
+
+        Receive-Job -Job $exportJob -ErrorAction Stop | Out-Null
+        Remove-Job -Job $exportJob
+
+        # ---- STAGE 3: Power On (85-100%) ----
+        If ($originalPowerState -eq "PoweredOn") {
+            Show-VMProgress -VMName $vmName -Stage "Powering VM back on..." `
+                -PercentComplete 88 -VMNumber $vmNumber -TotalVMs $vmCount
+
+            Write-Log "Powering VM back on..."
+            Start-VM -VM $vm -Confirm:$false | Out-Null
+
+            Show-VMProgress -VMName $vmName -Stage "Waiting for VMware Tools..." `
+                -PercentComplete 93 -VMNumber $vmNumber -TotalVMs $vmCount `
+                -CurrentOperation "Waiting for guest OS to be ready"
+
+            Wait-Tools -VM $vm -TimeoutSeconds 120 | Out-Null
+            Write-Log "VM is back online" "SUCCESS"
+        }
+
+        # ---- STAGE 4: Complete ----
+        $backupSizeGB = Get-FolderSize -Path $vmBackupPath
+        $duration     = [math]::Round(((Get-Date) - $vmStartTime).TotalMinutes, 2)
+
+        Show-VMProgress -VMName $vmName -Stage "Backup complete!" `
+            -PercentComplete 100 -VMNumber $vmNumber -TotalVMs $vmCount `
+            -CurrentOperation "Size: $backupSizeGB GB | Duration: $duration mins"
+
+        Start-Sleep -Seconds 2
+
+        Write-Log "Backup completed: $vmName" "SUCCESS"
+        Write-Log "Size     : $backupSizeGB GB"
+        Write-Log "Duration : $duration minutes"
+        Write-Log "Path     : $vmBackupPath"
+
+        $results += [PSCustomObject]@{
+            Order         = $vmNumber
+            VMName        = $vmName
+            Status        = "SUCCESS"
+            BackupPath    = $vmBackupPath
+            BackupSizeGB  = $backupSizeGB
+            DurationMins  = $duration
+            OriginalState = $originalPowerState
+            CompletedAt   = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+        }
+
+    } Catch {
+        Write-Log "Failed to backup $vmName : $_" "ERROR"
+
+        Try {
+            $vm = Get-VM -Name $vmName -ErrorAction SilentlyContinue
+            If ($vm -and $vm.PowerState -eq "PoweredOff" -and $originalPowerState -eq "PoweredOn") {
+                Write-Log "Restoring VM power state after failure..." "WARNING"
+                Start-VM -VM $vm -Confirm:$false | Out-Null
+            }
+        } Catch {
+            Write-Log "Could not restore power state for $vmName" "ERROR"
+        }
+
+        $results += [PSCustomObject]@{
+            Order         = $vmNumber
+            VMName        = $vmName
+            Status        = "FAILED"
+            BackupPath    = "N/A"
+            BackupSizeGB  = 0
+            DurationMins  = [math]::Round(((Get-Date) - $vmStartTime).TotalMinutes, 2)
+            OriginalState = $originalPowerState
+            CompletedAt   = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+        }
+
+        Write-Log "Continuing to next VM..." "WARNING"
+    }
+
+    Write-Progress -Id 2 -Activity "Current VM: $vmName" -Completed
+}
+
+Write-Progress -Id 1 -Activity "VMware Backup Progress" -Completed
+
+# ============================================================
+# FINAL SUMMARY
+# ============================================================
+$totalDuration = [math]::Round(((Get-Date) - $startTime).TotalMinutes, 2)
+$successful    = ($results | Where-Object { $_.Status -eq "SUCCESS" }).Count
+$failed        = ($results | Where-Object { $_.Status -eq "FAILED" }).Count
+$totalSizeGB   = ($results | Measure-Object -Property BackupSizeGB -Sum).Sum
+
+Write-Log "============================================"
+Write-Log "BACKUP JOB COMPLETE"
+Write-Log "Total VMs      : $vmCount"
+Write-Log "Successful     : $successful"
+Write-Log "Failed         : $failed"
+Write-Log "Total Size     : $totalSizeGB GB"
+Write-Log "Total Duration : $totalDuration minutes"
+Write-Log "Log File       : $logFile"
+Write-Log "============================================"
+
+$results | Format-Table -AutoSize
+
+$csvPath = Join-Path $backupRoot "BackupSummary_$(Get-Date -Format 'yyyyMMdd_HHmmss').csv"
+$results | Export-Csv -Path $csvPath -NoTypeInformation
+Write-Log "Summary saved to: $csvPath"
+
+Disconnect-VIServer -Server $vCenterServer -Confirm:$false
+Write-Log "Disconnected from vCenter"

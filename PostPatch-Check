@@ -1,0 +1,234 @@
+# ============================================================
+# VMware VM Backup Script - Cold OVF/OVA Export
+# Prerequisites: VMware PowerCLI installed
+# Run as: Administrator
+# ============================================================
+
+# ============================================================
+# CONFIGURATION - Edit these values before running
+# ============================================================
+$vCenterServer  = "vcenter.yourdomain.com"      # vCenter hostname or IP
+$backupRoot     = "D:\VMBackups"                 # Local backup destination
+$logFile        = "D:\VMBackups\BackupLog_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
+$exportFormat   = "ovf"                          # "ovf" or "ova"
+
+# List of VMs to back up
+$vmNames = @(
+    "VM-Name-1",
+    "VM-Name-2",
+    "VM-Name-3"
+)
+
+# ============================================================
+# FUNCTIONS
+# ============================================================
+Function Write-Log {
+    Param([string]$Message, [string]$Level = "INFO")
+    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $logEntry  = "$timestamp [$Level] $Message"
+    Add-Content -Path $logFile -Value $logEntry
+    Switch ($Level) {
+        "INFO"    { Write-Host $logEntry -ForegroundColor Cyan }
+        "SUCCESS" { Write-Host $logEntry -ForegroundColor Green }
+        "WARNING" { Write-Host $logEntry -ForegroundColor Yellow }
+        "ERROR"   { Write-Host $logEntry -ForegroundColor Red }
+    }
+}
+
+Function Get-FolderSize {
+    Param([string]$Path)
+    $size = (Get-ChildItem -Path $Path -Recurse -ErrorAction SilentlyContinue | 
+        Measure-Object -Property Length -Sum).Sum
+    Return [math]::Round($size / 1GB, 2)
+}
+
+# ============================================================
+# PRE-FLIGHT CHECKS
+# ============================================================
+# Check PowerCLI is installed
+If (!(Get-Module -ListAvailable -Name VMware.PowerCLI)) {
+    Write-Host "VMware PowerCLI is not installed. Install it with:" -ForegroundColor Red
+    Write-Host "Install-Module -Name VMware.PowerCLI -Force" -ForegroundColor Yellow
+    Exit 1
+}
+
+# Create backup root if it doesn't exist
+If (!(Test-Path $backupRoot)) {
+    New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
+    Write-Log "Created backup directory: $backupRoot"
+}
+
+# Check available disk space
+$drive       = Split-Path -Qualifier $backupRoot
+$freeSpaceGB = [math]::Round((Get-PSDrive -Name $drive.TrimEnd(':') ).Free / 1GB, 2)
+Write-Log "Available disk space on $drive : $freeSpaceGB GB"
+
+If ($freeSpaceGB -lt 50) {
+    Write-Log "WARNING: Low disk space ($freeSpaceGB GB free). Backup may fail." "WARNING"
+}
+
+# ============================================================
+# CONNECT TO VCENTER
+# ============================================================
+Try {
+    Write-Log "Connecting to vCenter: $vCenterServer"
+    Connect-VIServer -Server $vCenterServer -ErrorAction Stop | Out-Null
+    Write-Log "Connected to vCenter successfully" "SUCCESS"
+} Catch {
+    Write-Log "Failed to connect to vCenter: $_" "ERROR"
+    Exit 1
+}
+
+# ============================================================
+# BACKUP SUMMARY
+# ============================================================
+$results = @()
+$startTime = Get-Date
+
+Write-Log "============================================"
+Write-Log "Starting backup of $($vmNames.Count) VMs"
+Write-Log "Backup destination : $backupRoot"
+Write-Log "Export format      : $exportFormat"
+Write-Log "============================================"
+
+# ============================================================
+# MAIN BACKUP LOOP
+# ============================================================
+ForEach ($vmName in $vmNames) {
+    $vmStartTime = Get-Date
+    Write-Log "--------------------------------------------"
+    Write-Log "Processing VM: $vmName"
+
+    Try {
+        # Get VM object
+        $vm = Get-VM -Name $vmName -ErrorAction Stop
+
+        # Create VM-specific backup folder with timestamp
+        $vmBackupPath = Join-Path $backupRoot "$vmName`_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
+        New-Item -ItemType Directory -Path $vmBackupPath -Force | Out-Null
+
+        # Check current power state
+        $originalPowerState = $vm.PowerState
+        Write-Log "Current power state: $originalPowerState"
+
+        # Power off VM if running
+        If ($originalPowerState -eq "PoweredOn") {
+            Write-Log "Shutting down VM gracefully..."
+            
+            # Try graceful shutdown first via VMware Tools
+            Shutdown-VMGuest -VM $vm -Confirm:$false | Out-Null
+            
+            # Wait for VM to power off (max 5 minutes)
+            $timeout = 300
+            $elapsed = 0
+            While ((Get-VM -Name $vmName).PowerState -ne "PoweredOff" -and $elapsed -lt $timeout) {
+                Start-Sleep -Seconds 10
+                $elapsed += 10
+                Write-Log "Waiting for shutdown... ($elapsed seconds)"
+            }
+
+            # Force power off if graceful shutdown failed
+            If ((Get-VM -Name $vmName).PowerState -ne "PoweredOff") {
+                Write-Log "Graceful shutdown timed out - forcing power off" "WARNING"
+                Stop-VM -VM $vm -Confirm:$false | Out-Null
+                Start-Sleep -Seconds 10
+            }
+
+            Write-Log "VM powered off successfully" "SUCCESS"
+        }
+
+        # Export VM to OVF/OVA
+        Write-Log "Starting export to $vmBackupPath"
+        
+        $exportParams = @{
+            VM          = $vm
+            Destination = $vmBackupPath
+            Format      = $exportFormat
+            Confirm     = $false
+            ErrorAction = "Stop"
+        }
+
+        Export-VApp @exportParams | Out-Null
+
+        # Calculate backup size
+        $backupSizeGB = Get-FolderSize -Path $vmBackupPath
+        $duration     = [math]::Round(((Get-Date) - $vmStartTime).TotalMinutes, 2)
+
+        Write-Log "Export completed successfully" "SUCCESS"
+        Write-Log "Backup size : $backupSizeGB GB"
+        Write-Log "Duration    : $duration minutes"
+
+        # Power VM back on if it was running before
+        If ($originalPowerState -eq "PoweredOn") {
+            Write-Log "Powering VM back on..."
+            Start-VM -VM $vm -Confirm:$false | Out-Null
+
+            # Wait for VMware Tools to report ready
+            Wait-Tools -VM $vm -TimeoutSeconds 120 | Out-Null
+            Write-Log "VM is back online" "SUCCESS"
+        }
+
+        # Log result
+        $results += [PSCustomObject]@{
+            VMName         = $vmName
+            Status         = "SUCCESS"
+            BackupPath     = $vmBackupPath
+            BackupSizeGB   = $backupSizeGB
+            DurationMins   = $duration
+            OriginalState  = $originalPowerState
+        }
+
+    } Catch {
+        Write-Log "Failed to backup $vmName : $_" "ERROR"
+
+        # Attempt to power VM back on if something went wrong
+        Try {
+            $vm = Get-VM -Name $vmName -ErrorAction SilentlyContinue
+            If ($vm -and $vm.PowerState -eq "PoweredOff" -and $originalPowerState -eq "PoweredOn") {
+                Write-Log "Attempting to restore VM power state after failure..." "WARNING"
+                Start-VM -VM $vm -Confirm:$false | Out-Null
+            }
+        } Catch {
+            Write-Log "Could not restore power state for $vmName" "ERROR"
+        }
+
+        $results += [PSCustomObject]@{
+            VMName         = $vmName
+            Status         = "FAILED"
+            BackupPath     = "N/A"
+            BackupSizeGB   = 0
+            DurationMins   = [math]::Round(((Get-Date) - $vmStartTime).TotalMinutes, 2)
+            OriginalState  = $originalPowerState
+        }
+    }
+}
+
+# ============================================================
+# FINAL SUMMARY
+# ============================================================
+$totalDuration = [math]::Round(((Get-Date) - $startTime).TotalMinutes, 2)
+$successful    = ($results | Where-Object { $_.Status -eq "SUCCESS" }).Count
+$failed        = ($results | Where-Object { $_.Status -eq "FAILED" }).Count
+$totalSizeGB   = ($results | Measure-Object -Property BackupSizeGB -Sum).Sum
+
+Write-Log "============================================"
+Write-Log "BACKUP COMPLETE"
+Write-Log "Total VMs     : $($vmNames.Count)"
+Write-Log "Successful    : $successful" 
+Write-Log "Failed        : $failed"
+Write-Log "Total Size    : $totalSizeGB GB"
+Write-Log "Total Duration: $totalDuration minutes"
+Write-Log "Log File      : $logFile"
+Write-Log "============================================"
+
+# Display results table
+$results | Format-Table -AutoSize
+
+# Export results to CSV
+$csvPath = Join-Path $backupRoot "BackupSummary_$(Get-Date -Format 'yyyyMMdd_HHmmss').csv"
+$results | Export-Csv -Path $csvPath -NoTypeInformation
+Write-Log "Summary exported to: $csvPath"
+
+# Disconnect from vCenter
+Disconnect-VIServer -Server $vCenterServer -Confirm:$false
+Write-Log "Disconnected from vCenter"
